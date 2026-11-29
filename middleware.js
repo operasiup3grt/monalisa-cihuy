@@ -3,11 +3,14 @@
    - Belum punya sesi  → diarahkan ke portal (https://www.portalgarut5.web.id/?ke=monalisa)
    - /masuk?t=TIKET    → tiket dari portal diperiksa, lalu sesi 12 jam dibuat
    - /keluar           → sesi dihapus, kembali ke portal
+   - /log              → catatan dari halaman (aplikasi dibuka, lama loading)
    Kunci rahasia: Environment Variable MONALISA_SECRET (sama dengan Script Property portal).
+   Log akses (opsional): MONALISA_LOG_URL (URL Web App Apps Script Log Monalisa) + MONALISA_LOG_KEY.
+   Kalau dua variabel log itu kosong, Monalisa tetap jalan seperti biasa tanpa mencatat.
    ========================================================= */
-import { next } from '@vercel/functions';
+import { next, waitUntil, ipAddress, geolocation } from '@vercel/functions';
 
-export const config = { matcher: ['/', '/index.html', '/masuk', '/keluar', '/sesi'] };
+export const config = { matcher: ['/', '/index.html', '/masuk', '/keluar', '/sesi', '/log'] };
 
 const PORTAL = 'https://garut5.com/';
 const PORTAL_MASUK = PORTAL + '?ke=monalisa';
@@ -48,6 +51,24 @@ const alihkan = (lokasi, kuki = []) => {
   return new Response(null, { status: 302, headers: h });
 };
 
+// ---------- Log akses ke Google Spreadsheet (dikirim di belakang layar, tidak memperlambat halaman) ----------
+function catat(request, data) {
+  const urlLog = process.env.MONALISA_LOG_URL, kunci = process.env.MONALISA_LOG_KEY;
+  if (!urlLog || !kunci) return;
+  let geo = {}; try { geo = geolocation(request) || {}; } catch {}
+  const baris = {
+    waktu: new Date().toISOString(),
+    ip: (() => { try { return ipAddress(request) || ''; } catch { return ''; } })() || (request.headers.get('x-forwarded-for') || '').split(',')[0].trim(),
+    kota: geo.city || '', wilayah: geo.countryRegion || '', negara: geo.country || '',
+    ua: (request.headers.get('user-agent') || '').slice(0, 300),
+    halaman: new URL(request.url).pathname,
+    ...data,
+  };
+  const kirim = fetch(urlLog, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ kunci, baris: [baris] }), redirect: 'follow' }).catch(() => {});
+  try { waitUntil(kirim); } catch {}
+}
+const akunDari = (sesi) => (sesi ? { akun: sesi.n || sesi.u || '', peran: sesi.r || '' } : {});
+
 export default async function middleware(request) {
   const url = new URL(request.url);
   const rahasia = process.env.MONALISA_SECRET;
@@ -57,12 +78,19 @@ export default async function middleware(request) {
 
   if (url.pathname === '/masuk') {
     const tiket = await periksa(url.searchParams.get('t'), rahasia, 'monalisa-tiket');
-    if (!tiket || tiket.exp - Date.now() > 2 * 60 * 1000) return alihkan(PORTAL_MASUK);
+    if (!tiket || tiket.exp - Date.now() > 2 * 60 * 1000) {
+      catat(request, { kejadian: 'Masuk dari portal', hasil: 'Tiket ditolak (palsu/kedaluwarsa)' });
+      return alihkan(PORTAL_MASUK);
+    }
     // Tiket yang dibuat SEBELUM pengguna menekan Keluar di browser ini tidak berlaku lagi
     // (mencegah tombol "Lanjut ke Monalisa" lama yang muncul lagi lewat tombol Back).
     const waktuKeluar = Number(ambilKuki(request, 'monalisa_keluar')) || 0;
     const dibuat = typeof tiket.iat === 'number' ? tiket.iat : tiket.exp - 2 * 60 * 1000;
-    if (dibuat <= waktuKeluar) return alihkan(PORTAL_MASUK);
+    if (dibuat <= waktuKeluar) {
+      catat(request, { kejadian: 'Masuk dari portal', hasil: 'Tiket lama ditolak (dibuat sebelum keluar)', ...akunDari(tiket) });
+      return alihkan(PORTAL_MASUK);
+    }
+    catat(request, { kejadian: 'Masuk dari portal', hasil: 'Berhasil', ...akunDari(tiket) });
     const umur = SESI_JAM * 3600;
     const sesi = await tandatangani({ aud: 'monalisa-sesi', u: tiket.u, n: tiket.n, r: tiket.r, exp: Date.now() + umur * 1000 }, rahasia);
     return alihkan('/', [
@@ -73,10 +101,21 @@ export default async function middleware(request) {
 
   if (url.pathname === '/sesi') { // dipakai halaman untuk memastikan sesi masih sah (mis. setelah tombol Back)
     const ok = await periksa(ambilKuki(request, 'monalisa_sesi'), rahasia, 'monalisa-sesi');
+    if (!ok) catat(request, { kejadian: 'Cek sesi', hasil: 'Sesi habis / tidak sah' });
     return new Response(null, { status: ok ? 204 : 401, headers: { 'Cache-Control': 'no-store' } });
   }
 
+  if (url.pathname === '/log') { // catatan dari halaman Monalisa (hanya untuk pengguna yang sudah login)
+    const sesi = await periksa(ambilKuki(request, 'monalisa_sesi'), rahasia, 'monalisa-sesi');
+    if (!sesi || request.method !== 'POST') return new Response(null, { status: 204 });
+    let d = {}; try { const t = await request.text(); if (t.length < 2000) d = JSON.parse(t); } catch {}
+    const teks = (v, n = 80) => String(v == null ? '' : v).slice(0, n);
+    catat(request, { kejadian: teks(d.kejadian), hasil: teks(d.hasil), aplikasi: teks(d.aplikasi), durasi: Number(d.durasi) || '', ...akunDari(sesi) });
+    return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
+  }
+
   if (url.pathname === '/keluar') {
+    catat(request, { kejadian: 'Keluar', hasil: 'Sesi diakhiri', ...akunDari(await periksa(ambilKuki(request, 'monalisa_sesi'), rahasia, 'monalisa-sesi')) });
     // keluar=1 → portal ikut mengakhiri sesinya, jadi tombol Back tidak bisa masuk lagi;
     // ke=monalisa → login berikutnya langsung kembali ke Monalisa
     return alihkan(PORTAL_MASUK + '&keluar=1', [ // kembali ke login portal versi Monalisa
@@ -87,6 +126,8 @@ export default async function middleware(request) {
   }
 
   // Halaman utama: wajib punya sesi yang sah
-  if (await periksa(ambilKuki(request, 'monalisa_sesi'), rahasia, 'monalisa-sesi')) return next();
+  const sesi = await periksa(ambilKuki(request, 'monalisa_sesi'), rahasia, 'monalisa-sesi');
+  if (sesi) { catat(request, { kejadian: 'Buka Monalisa', hasil: 'Diizinkan', ...akunDari(sesi) }); return next(); }
+  catat(request, { kejadian: 'Buka Monalisa', hasil: ambilKuki(request, 'monalisa_sesi') ? 'Sesi habis → ke login portal' : 'Belum login → ke login portal' });
   return alihkan(PORTAL_MASUK);
 }
