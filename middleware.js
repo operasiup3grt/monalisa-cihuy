@@ -93,8 +93,10 @@ export default async function middleware(request) {
     catat(request, { kejadian: 'Masuk dari portal', hasil: 'Berhasil', ...akunDari(tiket) });
     const umur = SESI_JAM * 3600;
     const sesi = await tandatangani({ aud: 'monalisa-sesi', u: tiket.u, n: tiket.n, r: tiket.r, exp: Date.now() + umur * 1000 }, rahasia);
+    const pernah = await tandatangani({ aud: 'monalisa-pernah', u: tiket.u, n: tiket.n, r: tiket.r, berakhir: Date.now() + umur * 1000, exp: Date.now() + 30 * 86400000 }, rahasia);
     return alihkan('/', [
       `monalisa_sesi=${sesi}; Path=/; Max-Age=${umur}; HttpOnly; Secure; SameSite=Lax`,
+      `monalisa_pernah=${pernah}; Path=/; Max-Age=${30 * 86400}; HttpOnly; Secure; SameSite=Lax`,
       `monalisa_nama=${encodeURIComponent(tiket.n || tiket.u)}; Path=/; Max-Age=${umur}; Secure; SameSite=Lax`,
     ]);
   }
@@ -121,6 +123,7 @@ export default async function middleware(request) {
     return alihkan(PORTAL_MASUK + '&keluar=1', [ // kembali ke login portal versi Monalisa
       'monalisa_sesi=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax',
       'monalisa_nama=; Path=/; Max-Age=0; Secure; SameSite=Lax',
+      'monalisa_pernah=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax',
       `monalisa_keluar=${Date.now()}; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Lax`,
     ]);
   }
@@ -128,6 +131,12 @@ export default async function middleware(request) {
   // Halaman utama: wajib punya sesi yang sah
   const sesi = await periksa(ambilKuki(request, 'monalisa_sesi'), rahasia, 'monalisa-sesi');
   if (sesi) { catat(request, { kejadian: 'Buka Monalisa', hasil: 'Diizinkan', ...akunDari(sesi) }); return next(); }
-  catat(request, { kejadian: 'Buka Monalisa', hasil: ambilKuki(request, 'monalisa_sesi') ? 'Sesi habis → ke login portal' : 'Belum login → ke login portal' });
+  const pernah = await periksa(ambilKuki(request, 'monalisa_pernah'), rahasia, 'monalisa-pernah');
+  if (pernah && Date.now() >= pernah.berakhir) {
+    const jam = new Date(pernah.berakhir).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit' });
+    catat(request, { kejadian: 'Buka Monalisa', hasil: `Sesi ${SESI_JAM} jam habis (pukul ${jam}) → ke login portal`, ...akunDari(pernah) });
+  } else {
+    catat(request, { kejadian: 'Buka Monalisa', hasil: ambilKuki(request, 'monalisa_sesi') ? 'Sesi tidak sah → ke login portal' : 'Belum login → ke login portal', ...akunDari(pernah) });
+  }
   return alihkan(PORTAL_MASUK);
 }
